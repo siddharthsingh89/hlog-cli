@@ -6,7 +6,7 @@ mod queue;
 mod state;
 
 use api::{ApiError, Client, Line, DEFAULT_API};
-use output::Style;
+use output::{clean, Style};
 use chrono::TimeZone;
 use std::io::{BufRead, IsTerminal};
 use std::process::ExitCode;
@@ -81,9 +81,23 @@ fn context() -> Ctx {
     let cfg = config::load();
     let base = std::env::var("HLOG_API").ok().filter(|s| !s.is_empty()).or(cfg.api.clone()).unwrap_or_else(|| DEFAULT_API.to_string());
     let base = base.trim_end_matches('/').to_string();
-    // Never send a token to a different server than the one it was issued by.
-    let token = if cfg.api.as_deref().map(|a| a.trim_end_matches('/')) == Some(base.as_str()) { cfg.token } else { None };
+    // Never send a token to a different server than the one it was issued by, nor over plain http to a remote host.
+    let same_server = cfg.api.as_deref().map(|a| a.trim_end_matches('/')) == Some(base.as_str());
+    let token = if same_server && !plain_http_remote(&base) { cfg.token } else { None };
     Ctx { base, token, style: Style::detect() }
+}
+
+/// `http://` to anything but this machine: a token sent there can be read by anyone on the network path.
+fn plain_http_remote(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("http://") else { return false };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    let host = host.to_ascii_lowercase();
+    !(host == "localhost" || host.ends_with(".localhost") || host == "127.0.0.1" || host == "[::1]")
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
@@ -612,11 +626,11 @@ fn review(ctx: &Ctx, weeks_ago: u32, post: bool) -> Result<(), String> {
     if post {
         let mut sorted: Vec<&Line> = lines.iter().collect();
         sorted.sort_by_key(|l| l.ts_ms);
-        let pick = |lvl: &str| sorted.iter().filter(|l| l.level == lvl).map(|l| l.text.clone()).take(POST_MAX).collect::<Vec<_>>();
+        let pick = |lvl: &str| sorted.iter().filter(|l| l.level == lvl).map(|l| clean(&l.text)).take(POST_MAX).collect::<Vec<_>>();
         let me = client.get("/me", &[]).map_err(|e| e.to_string())?;
         let shares = me["public_levels"].as_array().is_some_and(|a| !a.is_empty());
         let link = match (shares, me["handle"].as_str()) {
-            (true, Some(h)) => Some(format!("{}/@{h}", ctx.base.trim_end_matches('/').trim_start_matches("https://").trim_start_matches("http://"))),
+            (true, Some(h)) => Some(format!("{}/@{}", ctx.base.trim_end_matches('/').trim_start_matches("https://").trim_start_matches("http://"), clean(h))),
             _ => None,
         };
         return match post_text(&pick("LEARN"), &pick("WIN"), link.as_deref()) {
@@ -818,7 +832,7 @@ fn follow(ctx: &Ctx, handle: &str, level: Option<String>) -> Result<(), String> 
     }
     let v = ctx.authed()?.post("/follows", body).map_err(|e| e.to_string())?.unwrap_or_default();
     let levels = v["levels"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "all public levels".into());
-    println!("now tailing @{} ({})", v["handle"].as_str().unwrap_or(handle), levels);
+    println!("now tailing @{} ({})", clean(v["handle"].as_str().unwrap_or(handle)), clean(&levels));
     Ok(())
 }
 
@@ -833,11 +847,14 @@ fn hostname() -> String {
 }
 
 fn login(ctx: &Ctx) -> Result<(), String> {
+    if plain_http_remote(&ctx.base) {
+        return Err(format!("refusing to log in over plain http to {} (use https://, or http only for localhost)", ctx.base));
+    }
     let client = Client::new(&ctx.base, None);
     let start = client.post("/device/start", serde_json::json!({ "client_name": hostname() })).map_err(|e| e.to_string())?.unwrap_or_default();
     let device = start["device_code"].as_str().ok_or("bad response from server")?.to_string();
-    let user_code = start["user_code"].as_str().unwrap_or("?");
-    let url = start["verification_url"].as_str().unwrap_or("");
+    let user_code = clean(start["user_code"].as_str().unwrap_or("?"));
+    let url = clean(start["verification_url"].as_str().unwrap_or(""));
     let mut interval = start["interval"].as_u64().unwrap_or(POLL_SECS);
     println!("open {url} and enter: {user_code}");
     println!("{}", ctx.style.dim("waiting for approval…"));
@@ -848,7 +865,7 @@ fn login(ctx: &Ctx) -> Result<(), String> {
                 let token = v["token"].as_str().ok_or("bad response from server")?.to_string();
                 config::save(&config::Config { api: Some(ctx.base.clone()), token: Some(token.clone()) })?;
                 // Say which account this machine is now: with two accounts it's easy to approve the wrong one.
-                let who = Client::new(&ctx.base, Some(token)).get("/me", &[]).ok().and_then(|me| me["handle"].as_str().map(str::to_string));
+                let who = Client::new(&ctx.base, Some(token)).get("/me", &[]).ok().and_then(|me| me["handle"].as_str().map(clean));
                 match who {
                     Some(h) => println!("logged in as @{h}. token saved to {}", config::path()?.display()),
                     None => println!("logged in (this account has no handle yet: pick one at {}/welcome). token saved to {}", ctx.base.trim_end_matches('/'), config::path()?.display()),
@@ -884,8 +901,8 @@ fn whoami(ctx: &Ctx) -> Result<(), String> {
     }
     match ctx.client().get("/me", &[]) {
         Ok(me) => {
-            let handle = me["handle"].as_str().map(|h| format!("@{h}")).unwrap_or_else(|| "(no handle yet)".into());
-            let token = me["token"]["name"].as_str().unwrap_or("this machine");
+            let handle = me["handle"].as_str().map(|h| format!("@{}", clean(h))).unwrap_or_else(|| "(no handle yet)".into());
+            let token = clean(me["token"]["name"].as_str().unwrap_or("this machine"));
             println!("{handle} on {host} {}", ctx.style.dim(&format!("({token})")));
             Ok(())
         }
@@ -915,6 +932,19 @@ fn logout(ctx: &Ctx) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_http_only_for_this_machine() {
+        use super::plain_http_remote as p;
+        assert!(!p("https://hlog.dev"));
+        assert!(!p("http://localhost:8787"));
+        assert!(!p("http://127.0.0.1:8787/"));
+        assert!(!p("http://[::1]:8787"));
+        assert!(!p("http://app.localhost"));
+        assert!(p("http://hlog.dev"));
+        assert!(p("http://localhost.evil.com"));
+        assert!(p("http://127.0.0.1.nip.io"));
+    }
+
     #[test]
     fn follow_polling_backs_off_when_quiet_and_resets_on_new_lines() {
         use super::next_poll;

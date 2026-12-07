@@ -79,7 +79,8 @@ impl Client {
                 let retry_after = r.header("Retry-After").and_then(|v| v.parse().ok());
                 let v: Value = r.into_json().unwrap_or(Value::Null);
                 let code = v["error"]["code"].as_str().unwrap_or("error").to_string();
-                let message = v["error"]["message"].as_str().unwrap_or("request failed").to_string();
+                // Messages can quote what was sent (an unknown level, a handle): print them as plain text only.
+                let message = crate::output::clean(v["error"]["message"].as_str().unwrap_or("request failed"));
                 Err(ApiError::Http { status, code, message, retry_after })
             }
             Err(e) => Err(ApiError::Network(e.to_string())),

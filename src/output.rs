@@ -2,6 +2,21 @@ use crate::api::Line;
 use chrono::{Local, TimeZone};
 use std::io::IsTerminal;
 
+/// Text from the server (other people's lines, handles, error messages) is shown as text, never as
+/// terminal commands: control characters (ESC starts escape sequences that can retitle the window, write
+/// the clipboard or hide output), C1 controls and bidi overrides are dropped; tabs and line breaks become
+/// spaces so one line stays one line.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() => None,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 pub struct Style {
     color: bool,
 }
@@ -45,16 +60,16 @@ impl Style {
             .single()
             .map(|d| d.format("%Y-%m-%dT%H:%M:%S%:z").to_string())
             .unwrap_or_else(|| l.ts_ms.to_string());
-        let level = format!("{:<5}", l.level);
+        let level = format!("{:<5}", clean(&l.level));
         let mut out = String::new();
         out.push_str(&self.dim(&ts));
         out.push(' ');
         if who {
-            out.push_str(&self.dim(&format!("[{}] ", l.handle)));
+            out.push_str(&self.dim(&format!("[{}] ", clean(&l.handle))));
         }
         out.push_str(&self.paint(Self::level_code(&l.level), &level));
         out.push(' ');
-        out.push_str(&self.tags(&l.text));
+        out.push_str(&self.tags(&clean(&l.text)));
         out
     }
 
@@ -143,7 +158,18 @@ fn enable_ansi() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Style;
+    use super::{clean, Style};
+    use crate::api::Line;
+
+    #[test]
+    fn strips_terminal_escapes_from_server_text() {
+        assert_eq!(clean("hi\x1b]52;c;ZXZpbA==\x07 there\x1b[2J"), "hi]52;c;ZXZpbA== there[2J");
+        assert_eq!(clean("a\tb\nc\u{9b}d\u{202e}e\u{7f}"), "a b cde");
+        assert_eq!(clean("ünïcode ✓ 漢字"), "ünïcode ✓ 漢字");
+        let l = Line { handle: "ev\x1bil".into(), ts_ms: 0, level: "INFO".into(), text: "x\x1b[31my".into(), cursor: String::new() };
+        let out = Style { color: false }.line(&l, true);
+        assert!(!out.contains('\x1b'), "{out:?}");
+    }
 
     #[test]
     fn colours_only_real_tags() {
