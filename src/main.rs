@@ -245,7 +245,8 @@ fn no_extra(rest: &[String]) -> Result<(), String> {
 
 fn one_handle(rest: &[String], cmd: &str) -> Result<String, String> {
     match rest {
-        [h] => Ok(h.trim_start_matches('@').to_string()),
+        // The handle goes into a URL path (DELETE /follows/<handle>): only a real handle, never "../x" or "a?b".
+        [h] if is_handle(h.trim_start_matches('@')) => Ok(h.trim_start_matches('@').to_string()),
         _ => Err(format!("usage: hlog {cmd} @handle")),
     }
 }
@@ -672,6 +673,13 @@ fn review(ctx: &Ctx, weeks_ago: u32, post: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A release tag as a bare version ("v0.5.0" -> "0.5.0"), or None for anything else: it is printed and stored.
+fn plain_version(tag: &str) -> Option<String> {
+    let v = tag.strip_prefix('v').unwrap_or(tag);
+    let ok = !v.is_empty() && v.len() <= 20 && v.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    ok.then(|| v.to_string())
+}
+
 /// At most once a day, and only on a terminal: tell the user if a newer release exists.
 fn update_notice() {
     if std::env::var_os("HLOG_NO_UPDATE_CHECK").is_some() || !std::io::stderr().is_terminal() {
@@ -691,7 +699,7 @@ fn update_notice() {
         .call()
         .ok()
         .and_then(|r| r.into_json::<serde_json::Value>().ok())
-        .and_then(|v| v["tag_name"].as_str().map(str::to_string));
+        .and_then(|v| v["tag_name"].as_str().and_then(plain_version));
     if let Some(l) = latest {
         if state::newer(&l, env!("CARGO_PKG_VERSION")) {
             let installer = if cfg!(windows) { "irm https://hlog.dev/install.ps1 | iex" } else { "curl -fsSL https://hlog.dev/install.sh | sh" };
@@ -766,13 +774,15 @@ fn post_text(learn: &[String], win: &[String], link: Option<&str>) -> Option<Str
     Some(parts.join("\n\n"))
 }
 
+/// Same rule as the server: 3–20 chars, a letter first, then letters, digits or _.
+fn is_handle(h: &str) -> bool {
+    h.len() >= 3 && h.len() <= 20 && h.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// "@maya#12" or "maya#12" -> ("maya", 12)
 fn parse_ref(s: &str) -> Option<(String, u64)> {
     let (h, n) = s.trim().trim_start_matches('@').split_once('#')?;
-    let handle_ok = h.len() >= 3
-        && h.len() <= 20
-        && h.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let handle_ok = is_handle(h);
     let seq: u64 = n.parse().ok().filter(|&n| n > 0)?;
     handle_ok.then(|| (h.to_lowercase(), seq))
 }
@@ -855,7 +865,7 @@ fn login(ctx: &Ctx) -> Result<(), String> {
     let device = start["device_code"].as_str().ok_or("bad response from server")?.to_string();
     let user_code = clean(start["user_code"].as_str().unwrap_or("?"));
     let url = clean(start["verification_url"].as_str().unwrap_or(""));
-    let mut interval = start["interval"].as_u64().unwrap_or(POLL_SECS);
+    let mut interval = start["interval"].as_u64().unwrap_or(POLL_SECS).clamp(1, 60);
     println!("open {url} and enter: {user_code}");
     println!("{}", ctx.style.dim("waiting for approval…"));
     loop {
@@ -884,7 +894,7 @@ fn login(ctx: &Ctx) -> Result<(), String> {
             Ok(None) => return Err("bad response from server".into()),
             Err(ApiError::Http { code, message, .. }) => match code.as_str() {
                 "authorization_pending" => continue,
-                "slow_down" => interval += 5,
+                "slow_down" => interval = (interval + 5).min(60),
                 _ => return Err(message),
             },
             Err(e) => return Err(e.to_string()),
@@ -1040,5 +1050,18 @@ mod tests {
         assert_eq!(one_handle(&s(&["@maya"]), "follow").unwrap(), "maya");
         assert!(one_handle(&s(&[]), "follow").is_err());
         assert!(one_handle(&s(&["a", "b"]), "follow").is_err());
+        assert!(one_handle(&s(&["../settings"]), "unfollow").is_err());
+        assert!(one_handle(&s(&["maya?x=1"]), "unfollow").is_err());
+        assert!(one_handle(&s(&["maya/../x"]), "unfollow").is_err());
+    }
+
+    #[test]
+    fn only_plain_versions_from_the_update_check() {
+        use super::plain_version as v;
+        assert_eq!(v("v0.5.0"), Some("0.5.0".into()));
+        assert_eq!(v("1.2"), Some("1.2".into()));
+        assert_eq!(v("v0.5.0\x1b]0;x\x07"), None);
+        assert_eq!(v(""), None);
+        assert_eq!(v("v1..2"), None);
     }
 }

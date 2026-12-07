@@ -77,7 +77,8 @@ impl Client {
             }
             Err(ureq::Error::Status(status, r)) => {
                 let retry_after = r.header("Retry-After").and_then(|v| v.parse().ok());
-                let v: Value = r.into_json().unwrap_or(Value::Null);
+                // into_string caps the body at 10 MB (into_json would read any size).
+                let v: Value = r.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
                 let code = v["error"]["code"].as_str().unwrap_or("error").to_string();
                 // Messages can quote what was sent (an unknown level, a handle): print them as plain text only.
                 let message = crate::output::clean(v["error"]["message"].as_str().unwrap_or("request failed"));
